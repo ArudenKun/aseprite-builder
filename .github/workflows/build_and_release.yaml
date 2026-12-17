@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - 'BuildLog.md'
+  schedule:
+    - cron: '0 0 1 * *'
   workflow_dispatch:
     inputs:
       publish:
@@ -13,6 +15,7 @@ on:
         type: boolean
         required: true
         default: true
+
 env:
   BUILD_TYPE: Release
 
@@ -20,23 +23,58 @@ jobs:
   fetch-aseprite-info:
     name: Fetch deps info
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       download-link: ${{ steps.aseprite-link.outputs.download-link }}
       release-tag: ${{ steps.aseprite-link.outputs.release-tag }}
+      is-new: ${{ steps.check-release.outputs.is-new }}
     steps:
       - name: Fetch Aseprite release link
         id: aseprite-link
         uses: a1393323447/fetch-release@main
         with:
-            group: aseprite
-            repo: aseprite
-            match: Aseprite-.*?-Source.zip
+          group: aseprite
+          repo: aseprite
+          match: Aseprite-.*?-Source.zip
+
+      - name: Check if release already exists
+        id: check-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.aseprite-link.outputs.release-tag }}
+        run: |
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "Failed to resolve latest Aseprite release tag" >&2
+            exit 1
+          fi
+
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}")
+
+          if [[ "$status" == "200" ]]; then
+            echo "Release $RELEASE_TAG already exists. Skipping build."
+            echo "is-new=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" == "404" ]]; then
+            echo "New release detected: $RELEASE_TAG"
+            echo "is-new=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected HTTP status $status checking release $RELEASE_TAG" >&2
+            exit 1
+          fi
 
   create-release:
     name: Create Release
     runs-on: ubuntu-latest
     needs: fetch-aseprite-info
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+    if: >-
+      ${{ needs.fetch-aseprite-info.outputs.is-new == 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish) }}
     permissions:
       contents: write
     steps:
@@ -52,19 +90,24 @@ jobs:
     name: Build Aseprite
     needs: [fetch-aseprite-info, create-release]
     if: >-
-      ${{ !cancelled() && needs.fetch-aseprite-info.result == 'success' &&
-          (needs.create-release.result == 'success' ||
-           (github.event_name == 'workflow_dispatch' && !inputs.publish &&
-            needs.create-release.result == 'skipped')) }}
+      ${{ !cancelled() &&
+          needs.fetch-aseprite-info.result == 'success' &&
+          (
+            (needs.fetch-aseprite-info.outputs.is-new == 'true' &&
+             needs.create-release.result == 'success') ||
+            (github.event_name == 'workflow_dispatch' &&
+             !inputs.publish &&
+             needs.create-release.result == 'skipped')
+          ) }}
     permissions:
       contents: write
     runs-on: ${{ matrix.os }}
     strategy:
-        matrix:
-          # Ubuntu 26.04's static OpenSSL dependencies break bundled libarchive.
-          # Keep the last working Linux baseline until that integration is fixed.
-          os: [ windows-latest, ubuntu-24.04, macOS-latest ]
-        fail-fast: false
+      matrix:
+        # Ubuntu 26.04's static OpenSSL dependencies break bundled libarchive.
+        # Keep the last working Linux baseline until that integration is fixed.
+        os: [windows-latest, ubuntu-24.04, macOS-latest]
+      fail-fast: false
     steps:
       - name: Install Dependencies
         if: runner.os == 'Linux'
@@ -113,7 +156,7 @@ jobs:
           fi
 
           cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=10.9 \
             -DENABLE_TESTS=OFF \
             -DENABLE_I18N_STRINGS=ON \
